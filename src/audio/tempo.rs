@@ -91,9 +91,15 @@ impl Speed {
     /// What the song goes through: a stretch by the first (its tempo alone), then a
     /// resample by the second (tempo and pitch, like a record). Together they make the
     /// speed's tempo at the pitch asked for. Each is exactly 1 when it has nothing to do.
+    /// `deck` scales tempo independently per deck for beat matching without changing pitch.
+    #[cfg(test)]
     fn stages(&self) -> (f32, f32) {
-        let speed = self.get();
-        let resample = if self.keeps_pitch() { 1.0 } else { speed } * self.pitch();
+        self.stages_with(1.0)
+    }
+
+    fn stages_with(&self, deck: f32) -> (f32, f32) {
+        let speed = (self.get() * deck).clamp(MIN_SPEED, MAX_SPEED);
+        let resample = if self.keeps_pitch() { 1.0 } else { self.get() } * self.pitch();
         // The stretch skips over the song past the top speed: each window would come from
         // further on than the last one's end, dropping what's between (a drum hit, even).
         // Fast and transposed down, the tempo wins and the pitch drops only as far as that
@@ -214,6 +220,8 @@ const BLOCK: usize = 1024;
 pub struct Tempo<S> {
     inner: S,
     speed: Arc<Speed>,
+    /// Independent per-deck tempo multiplier (f32 bits, 1.0 = natural speed) for beat matching.
+    deck_ratio: Arc<AtomicU32>,
     /// The song's format when it started: one for its whole length.
     channels: rodio::ChannelCount,
     rate: rodio::SampleRate,
@@ -247,6 +255,11 @@ pub struct Tempo<S> {
 impl<S: rodio::Source> Tempo<S> {
     /// `inner` starts `at` into the song; `pos` follows where it's up to.
     pub fn new(inner: S, speed: Arc<Speed>, at: Duration, pos: Arc<AtomicU64>) -> Self {
+        Self::with_deck(inner, speed, Arc::new(AtomicU32::new(1f32.to_bits())), at, pos)
+    }
+
+    /// Like [`Self::new`], with an independent per-deck tempo multiplier `deck_ratio` (f32 bits).
+    pub fn with_deck(inner: S, speed: Arc<Speed>, deck_ratio: Arc<AtomicU32>, at: Duration, pos: Arc<AtomicU64>) -> Self {
         let (channels, rate) = (inner.channels(), inner.sample_rate());
         let ch = channels.get() as usize;
         let stretch = Stretch::new(rate.get(), ch);
@@ -255,6 +268,7 @@ impl<S: rodio::Source> Tempo<S> {
         let mut t = Self {
             inner,
             speed,
+            deck_ratio,
             channels,
             rate,
             pos,
@@ -277,6 +291,10 @@ impl<S: rodio::Source> Tempo<S> {
         };
         t.reset(at);
         t
+    }
+
+    fn deck(&self) -> f32 {
+        f32::from_bits(self.deck_ratio.load(Ordering::Relaxed)).clamp(MIN_SPEED, MAX_SPEED)
     }
 
     fn ch(&self) -> usize {
@@ -330,7 +348,7 @@ impl<S: rodio::Source> Tempo<S> {
     /// The song's next frames, stretched as far as the resampler needs, onto `mid`.
     /// False once the song's over.
     fn stretched(&mut self) -> bool {
-        let (stretch, _) = self.speed.stages();
+        let (stretch, _) = self.speed.stages_with(self.deck());
         if stretch != 1.0 {
             return self.stretch_hop(stretch);
         }
@@ -474,7 +492,7 @@ impl<S: rodio::Source> Tempo<S> {
     /// The next frame, resampled to the pitch (and, not keeping it, the speed), onto
     /// `out`. False once the song's over.
     fn next_frame(&mut self) -> bool {
-        let (_, ratio) = self.speed.stages();
+        let (_, ratio) = self.speed.stages_with(self.deck());
         if ratio == 1.0 {
             self.mid_t = self.mid_t.round();
         } else if self.kernel.ratio != ratio {
@@ -529,7 +547,7 @@ impl<S: rodio::Source> Iterator for Tempo<S> {
         let sample = *self.out.get(self.out_pos)?;
         let ch = self.ch();
         if self.out_pos.is_multiple_of(ch) {
-            self.pos.store(self.out_ms[self.out_pos / ch], Ordering::Relaxed);
+            self.pos.store(self.out_ms[self.out_pos / ch], Ordering::Release);
         }
         self.out_pos += 1;
         // The next block at once, so the span after this one is known.

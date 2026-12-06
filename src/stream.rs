@@ -90,6 +90,9 @@ struct Inner {
     refused: bool,
     after_bot_check: bool,
     readers: usize,
+    /// Keeps the download alive while an analysis reader closes before playback opens its own.
+    pins: usize,
+    had_reader: bool,
     /// Set once a reader existed and all were dropped.
     cancelled: bool,
     /// Blocks the workers may fetch; lifted to all of them when a reader opens.
@@ -187,6 +190,8 @@ impl Shared {
                 refused: false,
                 after_bot_check: false,
                 readers: 0,
+                pins: 0,
+                had_reader: false,
                 cancelled: false,
                 limit,
                 wants: Vec::new(),
@@ -242,6 +247,20 @@ impl Shared {
     /// Every block is in memory: readers never wait and the buffer can be replayed.
     pub fn is_complete(&self) -> bool {
         self.inner.lock().unwrap().blocks.iter().all(Option::is_some)
+    }
+
+    pub fn is_windowed(&self) -> bool {
+        self.inner.lock().unwrap().windowed
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.lock().unwrap().cancelled
+    }
+
+    /// Keep the stream alive between an off-thread analysis reader closing and playback opening.
+    pub fn pin(self: &Arc<Self>) -> StreamPin {
+        self.inner.lock().unwrap().pins += 1;
+        StreamPin(self.clone())
     }
 
     /// How much of the song's start is in memory, unbroken: reading that far won't wait
@@ -756,6 +775,20 @@ pub async fn probe_feed(http: &reqwest::Client, url: &str, ua: &str) -> anyhow::
     Ok((resp.url().to_string(), total))
 }
 
+pub struct StreamPin(Arc<Shared>);
+
+impl Drop for StreamPin {
+    fn drop(&mut self) {
+        let mut inner = self.0.inner.lock().unwrap();
+        inner.pins = inner.pins.saturating_sub(1);
+        if inner.had_reader && inner.readers == 0 && inner.pins == 0 {
+            inner.cancelled = true;
+            self.0.ready.notify_all();
+            self.0.changed.notify_waiters();
+        }
+    }
+}
+
 pub struct StreamReader {
     shared: Arc<Shared>,
     pos: u64,
@@ -771,6 +804,7 @@ impl StreamReader {
         {
             let mut inner = shared.inner.lock().unwrap();
             inner.readers += 1;
+            inner.had_reader = true;
             inner.limit = inner.blocks.len();
             inner.wants.push((id, 0));
         }
@@ -784,7 +818,7 @@ impl Drop for StreamReader {
         let mut inner = self.shared.inner.lock().unwrap();
         inner.readers -= 1;
         inner.wants.retain(|&(id, _)| id != self.id);
-        if inner.readers == 0 {
+        if inner.readers == 0 && inner.pins == 0 {
             // Stops the workers once their current request finishes.
             inner.cancelled = true;
         }

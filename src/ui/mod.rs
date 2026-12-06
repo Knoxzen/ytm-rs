@@ -812,6 +812,8 @@ pub struct App {
     sponsorblock: bool,
     /// Play consecutive songs without a pause between them (Settings › Playback).
     gapless: bool,
+    /// Beat-match and blend compatible consecutive songs with per-deck tempo and EQ.
+    auto_mix: bool,
     /// Crossfade between songs, and over how many seconds.
     crossfade: bool,
     crossfade_secs: u32,
@@ -1356,6 +1358,7 @@ impl App {
             time_left: get("time_left").is_some_and(|v| v == "1"),
             sponsorblock: get("sponsorblock").is_some_and(|v| v == "1"),
             gapless: get("gapless").is_none_or(|v| v == "1"),
+            auto_mix: get("auto_mix").is_some_and(|v| v == "1"),
             crossfade: get("crossfade").is_some_and(|v| v == "1"),
             handoff: false,
             sleep: None,
@@ -1541,6 +1544,7 @@ impl App {
         jam::dev_hooks(&mut app);
         app.audio.set_normalize(app.normalize);
         app.set_gapless();
+        app.set_auto_mix();
         app.audio.set_spectrum(app.visualizer);
         app.set_crossfade();
         app.audio.set_pause_fade(app.pause_fade);
@@ -2709,6 +2713,7 @@ impl eframe::App for App {
         storage.set_string("download_liked", b(self.download_liked));
         storage.set_string("kept_downloaded", serde_json::to_string(&self.kept_downloaded).unwrap_or_default());
         storage.set_string("gapless", b(self.gapless));
+        storage.set_string("auto_mix", b(self.auto_mix));
         storage.set_string("crossfade", b(self.crossfade));
         storage.set_string("crossfade_secs", self.crossfade_secs.to_string());
         storage.set_string("crossfade_skips", b(self.crossfade_skips));
@@ -2903,8 +2908,15 @@ struct VideoChoice {
     video: bool,
 }
 
-/// The next track staged into the audio engine for gapless handoff behind `after`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StagedKind {
+    Gapless,
+    AutoMix,
+}
+
+/// The next track staged into the audio engine ahead of `after`.
 struct StagedNext {
+    kind: StagedKind,
     after: u64,
     generation: u64,
     repeat_one: bool,

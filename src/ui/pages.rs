@@ -2614,6 +2614,12 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             });
         }
         divider(ui);
+        setting_row(ui, tr!("settings-auto-mix"), Some(tr!("settings-auto-mix-desc")), |ui| {
+            if toggle(ui, &mut app.auto_mix, tr!("settings-auto-mix")).changed() {
+                app.set_auto_mix();
+            }
+        });
+        divider(ui);
         setting_row(ui, tr!("settings-skip-silence"), Some(tr!("settings-skip-silence-desc")), |ui| {
             if toggle(ui, &mut app.skip_silence, tr!("settings-skip-silence")).changed() {
                 app.audio.set_skip_silence(app.skip_silence);

@@ -12,7 +12,7 @@ use crate::lyrics::Lyrics;
 use crate::model::Track;
 
 use super::queue::{Entry, QueueFill};
-use super::{App, PlayingAs, Repeat, Session, Sleep, StagedNext, VideoChoice, jam, lyric_prefs, widgets};
+use super::{App, PlayingAs, Repeat, Session, Sleep, StagedKind, StagedNext, VideoChoice, jam, lyric_prefs, widgets};
 
 enum Start {
     Usual,
@@ -765,17 +765,24 @@ impl App {
     }
 
     pub(crate) fn set_crossfade(&mut self) {
-        if self.crossfade {
+        if self.crossfade && self.staged.as_ref().is_some_and(|s| s.kind == StagedKind::Gapless) {
             self.clear_staged();
         }
         self.audio.set_crossfade(if self.crossfade { self.crossfade_secs } else { 0 });
     }
 
     pub(crate) fn set_gapless(&mut self) {
-        if !self.gapless {
+        if !self.gapless && self.staged.as_ref().is_some_and(|s| s.kind == StagedKind::Gapless) {
             self.clear_staged();
         }
         self.audio.set_gapless(self.gapless);
+    }
+
+    pub(crate) fn set_auto_mix(&mut self) {
+        if !self.auto_mix && self.staged.as_ref().is_some_and(|s| s.kind == StagedKind::AutoMix) {
+            self.clear_staged();
+        }
+        self.audio.set_auto_mix(self.auto_mix);
     }
 
     fn alloc_generation(&mut self) -> u64 {
@@ -797,9 +804,13 @@ impl App {
         (!(self.hide_explicit && track.explicit)).then_some(track)
     }
 
-    /// Stage the next track's decoder ahead of the current song's end for gapless handoff.
-    pub(super) fn stage_next(&mut self, after: u64) {
-        if after != self.generation || !self.gapless || self.crossfade || self.jam.guest() || !self.audio.status.started(after) {
+    /// Stage the next track's decoder ahead of the current song's end for gapless or DJ auto-mix.
+    fn stage_upcoming(&mut self, after: u64, kind: StagedKind) {
+        let mode_ok = match kind {
+            StagedKind::Gapless => self.gapless && !self.crossfade,
+            StagedKind::AutoMix => self.auto_mix,
+        };
+        if after != self.generation || !mode_ok || self.jam.guest() || !self.audio.status.started(after) {
             return;
         }
         // A-B repeat goes back before the end: no next song to fetch on every pass.
@@ -807,16 +818,32 @@ impl App {
             return;
         }
         let repeat_one = self.repeats_one();
+        // Skip beat-matching when repeating the same single song (crossfade/gapless handles it).
+        if kind == StagedKind::AutoMix && repeat_one {
+            return;
+        }
         let Some(track) = self.gapless_next(repeat_one).cloned() else { return };
         let song_of = self.song_of(&track);
         let generation = self.alloc_generation();
         let fallback_duration_ms = track.duration.map_or(0, |d| d as u64 * 1000);
         self.audio.status.staged_gen.store(generation, Ordering::Release);
-        self.staged = Some(StagedNext { after, generation, repeat_one, want_song: song_of.is_some(), track: track.clone(), song: None });
-        self.backend.request(Req::StageNext { video_id: track.id, after, generation, song_of, fallback_duration_ms });
+        self.staged = Some(StagedNext { kind, after, generation, repeat_one, want_song: song_of.is_some(), track: track.clone(), song: None });
+        let req = match kind {
+            StagedKind::Gapless => Req::StageNext { video_id: track.id, after, generation, song_of, fallback_duration_ms },
+            StagedKind::AutoMix => Req::StageMix { video_id: track.id, after, generation, song_of, fallback_duration_ms },
+        };
+        self.backend.request(req);
     }
 
-    /// Drop any staged gapless next track (when the queue, repeat/shuffle, or settings change).
+    pub(super) fn stage_next(&mut self, after: u64) {
+        self.stage_upcoming(after, StagedKind::Gapless);
+    }
+
+    pub(super) fn stage_mix(&mut self, after: u64) {
+        self.stage_upcoming(after, StagedKind::AutoMix);
+    }
+
+    /// Drop any staged gapless or auto-mix next track (when queue, repeat/shuffle, or settings change).
     pub(super) fn clear_staged(&mut self) {
         if self.staged.take().is_some() {
             self.audio.status.staged_gen.store(0, Ordering::Release);
@@ -824,14 +851,26 @@ impl App {
         }
     }
 
-    /// Every frame: if what plays next no longer matches the staged gapless track, drop it so
+    /// Every frame: if what plays next no longer matches the staged track, drop it so
     /// the audio engine won't play the wrong one.
     pub(super) fn sync_staged(&mut self) {
         let Some(staged) = &self.staged else { return };
+        // If audio-side DJ planning rejected/fell back while `wanted_gen` stayed on current,
+        // release `self.staged` so fallback gapless staging can still proceed.
+        if staged.kind == StagedKind::AutoMix
+            && self.audio.status.staged_gen.load(Ordering::Acquire) == 0
+            && self.audio.status.wanted_gen.load(Ordering::Relaxed) == self.generation
+        {
+            self.staged = None;
+            return;
+        }
         let repeat_one = self.repeats_one();
         let expected = self.gapless_next(repeat_one);
-        let matches = self.gapless
-            && !self.crossfade
+        let mode_ok = match staged.kind {
+            StagedKind::Gapless => self.gapless && !self.crossfade,
+            StagedKind::AutoMix => self.auto_mix && !repeat_one,
+        };
+        let matches = mode_ok
             && !self.jam.guest()
             && staged.after == self.generation
             && staged.repeat_one == repeat_one
@@ -857,6 +896,16 @@ impl App {
     /// The staged gapless track `generation` began playing seamlessly after the previous song:
     /// advance the queue and refresh UI/media/lyrics without touching the audio player.
     pub(super) fn on_gapless_advanced(&mut self, generation: u64) {
+        self.on_staged_advanced(generation, true);
+    }
+
+    /// The armed DJ auto-mix track `generation` began overlapping on an aligned beat:
+    /// advance the queue and refresh UI/media/lyrics while both decks blend in the audio engine.
+    pub(super) fn on_mix_advanced(&mut self, generation: u64) {
+        self.on_staged_advanced(generation, false);
+    }
+
+    fn on_staged_advanced(&mut self, generation: u64, from_zero: bool) {
         self.sync_staged();
         let Some(staged) = self.staged.take().filter(|s| s.generation == generation) else {
             // `clear_staged` raced with the audio thread's gate: the engine already switched
@@ -910,7 +959,7 @@ impl App {
         self.backend.request(Req::GaplessStarted { video_id: shown.id.clone(), generation });
         self.show_in_media(&shown);
         if let Some(m) = &mut self.media {
-            m.start(Duration::ZERO);
+            m.start(if from_zero { Duration::ZERO } else { self.audio.status.position() });
         }
         self.request_art();
         self.refresh_lyrics(shown);

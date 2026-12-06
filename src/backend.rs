@@ -127,6 +127,8 @@ pub enum Req {
     Prefetch { video_id: String, song_of: Option<Track> },
     /// Open and queue the next track's decoder ahead of the current song's end for gapless playback.
     StageNext { video_id: String, after: u64, generation: u64, song_of: Option<Track>, fallback_duration_ms: u64 },
+    /// Resolve, buffer, and analyze the next track's intro beats ahead of a DJ auto-mix overlap.
+    StageMix { video_id: String, after: u64, generation: u64, song_of: Option<Track>, fallback_duration_ms: u64 },
     /// A staged gapless track began playing: promote its buffer to `current` and report the play.
     GaplessStarted { video_id: String, generation: u64 },
     Like { video_id: String, like: bool },
@@ -201,7 +203,7 @@ impl Req {
             Req::Link { .. } => crate::tr!("link-open"),
             Req::PlayCollection { .. } => crate::tr!("settings-playback"),
             Req::Play { .. } => crate::tr!("settings-playback"),
-            Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } => crate::tr!("settings-playback"),
+            Req::Prefetch { .. } | Req::StageNext { .. } | Req::StageMix { .. } | Req::GaplessStarted { .. } => crate::tr!("settings-playback"),
             Req::VideoStream { .. } | Req::MusicVideo(_) => crate::tr!("ui-video"),
             Req::Canvas(_) => crate::tr!("settings-animated-covers"),
             Req::Like { .. } | Req::LikeMany { .. } | Req::UnlikeBoth { .. } => crate::tr!("ui-like"),
@@ -229,7 +231,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::Lyrics(_) | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable)
+        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::StageMix { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::Lyrics(_) | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable)
     }
 }
 
@@ -1747,6 +1749,10 @@ impl Backend {
                     self.stage_next(&video_id, after, generation, song_of.as_ref(), fallback_duration_ms).await?;
                     return Ok(None);
                 }
+                Req::StageMix { video_id, after, generation, song_of, fallback_duration_ms } => {
+                    self.stage_mix(&video_id, after, generation, song_of.as_ref(), fallback_duration_ms).await?;
+                    return Ok(None);
+                }
                 Req::GaplessStarted { video_id, generation } => {
                     self.gapless_started(video_id, generation);
                     return Ok(None);
@@ -2416,7 +2422,7 @@ impl Backend {
     }
 
     fn stream_usable(&self, s: &Arc<Shared>) -> bool {
-        s.error().is_none() && !(self.visionos_hls.load(Ordering::Relaxed) && s.segments.is_none() && !s.is_complete())
+        s.error().is_none() && !s.is_cancelled() && !(self.visionos_hls.load(Ordering::Relaxed) && s.segments.is_none() && !s.is_complete())
     }
 
     fn cancel_if_not_current(&self, s: &Arc<Shared>) {
@@ -2425,19 +2431,28 @@ impl Backend {
         }
     }
 
-    /// Open the next song's decoder ahead of the current track's end and queue it for
-    /// gapless handoff. Errors fail quietly so normal end-of-track advance still runs.
-    async fn stage_next(&self, listed: &str, after: u64, generation: u64, song_of: Option<&Track>, fallback_duration_ms: u64) -> anyhow::Result<()> {
-        let still_staged = || {
-            self.audio.status.wanted_gen.load(Ordering::Relaxed) == after
-                && self.audio.status.staged_gen.load(Ordering::Acquire) == generation
-        };
-        if !still_staged() {
-            return Ok(());
+    fn staged_still_valid(&self, after: u64, generation: u64) -> bool {
+        self.audio.status.wanted_gen.load(Ordering::Relaxed) == after
+            && self.audio.status.staged_gen.load(Ordering::Acquire) == generation
+    }
+
+    fn drop_staged_if(&self, generation: u64, shared: &Arc<Shared>) {
+        let mut slot = self.staged.lock().unwrap();
+        if slot.as_ref().is_some_and(|(g, _, _)| *g == generation) {
+            slot.take();
+        }
+        drop(slot);
+        self.cancel_if_not_current(shared);
+    }
+
+    /// Resolve and buffer Track 2 into `self.staged` for either gapless or DJ auto-mix staging.
+    async fn prepare_staged_stream(&self, listed: &str, after: u64, generation: u64, song_of: Option<&Track>) -> anyhow::Result<Option<Arc<Shared>>> {
+        if !self.staged_still_valid(after, generation) {
+            return Ok(None);
         }
         let mut song = self.song_version(listed, song_of, PREFETCH_SONG_WAIT).await;
-        if !still_staged() {
-            return Ok(());
+        if !self.staged_still_valid(after, generation) {
+            return Ok(None);
         }
         let mut video_id = song.as_ref().map_or(listed, |s| s.id.as_str()).to_owned();
         let buffered = {
@@ -2459,9 +2474,9 @@ impl Backend {
                 Err(e) => return Err(e),
             },
         };
-        if !still_staged() {
+        if !self.staged_still_valid(after, generation) {
             self.cancel_if_not_current(&shared);
-            return Ok(());
+            return Ok(None);
         }
         if let Some(song) = song {
             let _ = self.tx.send(Resp::StagedSong { generation, listed: listed.to_owned(), song });
@@ -2472,24 +2487,22 @@ impl Backend {
         {
             self.cancel_if_not_current(&old);
         }
+        Ok(Some(shared))
+    }
+
+    /// Open the next song's decoder ahead of the current track's end and queue it for
+    /// gapless handoff. Errors fail quietly so normal end-of-track advance still runs.
+    async fn stage_next(&self, listed: &str, after: u64, generation: u64, song_of: Option<&Track>, fallback_duration_ms: u64) -> anyhow::Result<()> {
+        let Some(shared) = self.prepare_staged_stream(listed, after, generation, song_of).await? else {
+            return Ok(());
+        };
         let (this, shared2) = (self.clone(), shared.clone());
         tokio::task::spawn_blocking(move || {
-            let valid = || {
-                this.audio.status.wanted_gen.load(Ordering::Relaxed) == after
-                    && this.audio.status.staged_gen.load(Ordering::Acquire) == generation
-            };
-            let drop_if_stale = || {
-                let mut slot = this.staged.lock().unwrap();
-                if slot.as_ref().is_some_and(|(g, _, _)| *g == generation) {
-                    slot.take();
-                }
-                drop(slot);
-                this.cancel_if_not_current(&shared2);
-            };
+            let valid = || this.staged_still_valid(after, generation);
             match stream::decoder(shared, false) {
                 Ok(decoder) => {
                     if !valid() {
-                        drop_if_stale();
+                        this.drop_staged_if(generation, &shared2);
                         return;
                     }
                     // Pre-decode the first Tempo block and warm head blocks off the audio thread
@@ -2500,12 +2513,43 @@ impl Backend {
                     if valid() {
                         this.audio.send(AudioCmd::QueueNext { after, generation, tempo, song_ms, shared: shared2, fallback_duration_ms });
                     } else {
-                        drop_if_stale();
+                        this.drop_staged_if(generation, &shared2);
                     }
                 }
                 Err(e) => {
                     log::debug!("stage gen {generation}: decoder failed ({e:#}); will fall back at end");
-                    drop_if_stale();
+                    this.drop_staged_if(generation, &shared2);
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Analyze Track 2's intro beats off-thread while keeping its stream alive, then hand
+    /// the beat grid to the audio engine for beat-matched transition planning.
+    async fn stage_mix(&self, listed: &str, after: u64, generation: u64, song_of: Option<&Track>, fallback_duration_ms: u64) -> anyhow::Result<()> {
+        let Some(shared) = self.prepare_staged_stream(listed, after, generation, song_of).await? else {
+            return Ok(());
+        };
+        let pin = shared.pin();
+        let (this, shared2) = (self.clone(), shared.clone());
+        tokio::task::spawn_blocking(move || {
+            let valid = || this.staged_still_valid(after, generation);
+            if !valid() {
+                drop(pin);
+                this.drop_staged_if(generation, &shared2);
+                return;
+            }
+            match crate::audio::beat::analyze_intro(shared) {
+                Some(intro) if valid() => {
+                    log::debug!("stage_mix gen {generation}: intro {:.1} BPM (conf {:.2}, {} beats)", intro.bpm, intro.confidence, intro.beats_ms.len());
+                    this.audio.send(AudioCmd::StageMix { after, generation, shared: shared2, fallback_duration_ms, intro, pin });
+                }
+                _ => {
+                    log::debug!("stage_mix gen {generation}: intro analysis unavailable/stale; falling back");
+                    drop(pin);
+                    let _ = this.audio.status.staged_gen.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Relaxed);
+                    this.drop_staged_if(generation, &shared2);
                 }
             }
         });
